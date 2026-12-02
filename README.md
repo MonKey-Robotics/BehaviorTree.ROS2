@@ -30,6 +30,25 @@ Note that this library is compatible **only** with:
 Additionally, check **plugins.hpp** to see how to learn how to
 wrap your Nodes into plugins that can be loaded at run-time.
 
+## MonKey-Robotics fork
+
+This fork of [BehaviorTree/BehaviorTree.ROS2](https://github.com/BehaviorTree/BehaviorTree.ROS2)
+(branch `humble`) differs from upstream only in `RosActionNode` (`bt_action_node.hpp`):
+
+- A node halted and re-ticked cancels only its current goal. Upstream kept the previous
+  goal's handle across a resend, so a halt on the next tick cancelled the finished goal,
+  rclcpp_action threw `UnknownGoalHandleError`, and the new goal kept running.
+- Feedback and result callbacks of earlier goals are ignored (a per-goal sequence number
+  replaces the goal-id compare that dereferenced a null or stale handle).
+- `cancelGoal()` warns instead of throwing when the client no longer tracks the goal.
+- The header defines `BT_ROS2_MONKEY_CANCEL_FIX`, so dependants can refuse to build
+  against upstream.
+
+Ports, virtuals and `ActionNodeErrorCode` are unchanged. The behaviour is covered by
+`behaviortree_ros2/test/test_action_node_cancel.cpp`
+(`colcon test --packages-select behaviortree_ros2`). Code built against the header
+template (every `RosActionNode` plugin) must be recompiled to get the fix.
+
 
 ## Acknowledgements
 

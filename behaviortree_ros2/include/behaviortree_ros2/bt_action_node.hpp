@@ -15,6 +15,13 @@
 
 #pragma once
 
+// MonKey-Robotics fork marker: a halted and re-ticked RosActionNode cancels only its
+// current goal, never throws for a stale goal handle, and ignores the callbacks of
+// earlier goals. Downstream code can `#ifndef` this to refuse building against upstream.
+#define BT_ROS2_MONKEY_CANCEL_FIX 1
+
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <optional>
@@ -243,6 +250,9 @@ private:
   NodeStatus on_feedback_state_change_;
   bool goal_received_;
   WrappedResult result_;
+  // Incremented for every goal sent; the callbacks of a goal capture its value and
+  // ignore themselves once a newer goal has been sent.
+  std::atomic<uint64_t> goal_seq_{ 0 };
 
   bool createClient(const std::string& action_name);
 };
@@ -395,8 +405,12 @@ inline NodeStatus RosActionNode<T>::tick()
 
     goal_received_ = false;
     future_goal_handle_ = {};
+    // forget the previous goal: cancelGoal() must not touch it and its late
+    // callbacks must not be taken for this goal's
+    goal_handle_ = nullptr;
     on_feedback_state_change_ = NodeStatus::RUNNING;
     result_ = {};
+    const uint64_t seq = ++goal_seq_;
 
     Goal goal;
 
@@ -409,8 +423,14 @@ inline NodeStatus RosActionNode<T>::tick()
 
     //--------------------
     goal_options.feedback_callback =
-        [this](typename GoalHandle::SharedPtr,
-               const std::shared_ptr<const Feedback> feedback) {
+        [this, seq](typename GoalHandle::SharedPtr,
+                    const std::shared_ptr<const Feedback> feedback) {
+          if(seq != goal_seq_)
+          {
+            RCLCPP_DEBUG(logger(), "%s: ignoring feedback of an earlier goal",
+                         name().c_str());
+            return;
+          }
           on_feedback_state_change_ = onFeedback(feedback);
           if(on_feedback_state_change_ == NodeStatus::IDLE)
           {
@@ -419,19 +439,22 @@ inline NodeStatus RosActionNode<T>::tick()
           emitWakeUpSignal();
         };
     //--------------------
-    goal_options.result_callback = [this](const WrappedResult& result) {
-      if(goal_handle_->get_goal_id() == result.goal_id)
+    goal_options.result_callback = [this, seq](const WrappedResult& result) {
+      if(seq != goal_seq_)
       {
-        RCLCPP_DEBUG(logger(), "result_callback");
-        result_ = result;
-        emitWakeUpSignal();
+        RCLCPP_DEBUG(logger(), "%s: ignoring the result of an earlier goal",
+                     name().c_str());
+        return;
       }
+      RCLCPP_DEBUG(logger(), "result_callback");
+      result_ = result;
+      emitWakeUpSignal();
     };
     //--------------------
     goal_options.goal_response_callback =
         [this](typename GoalHandle::SharedPtr const future_handle) {
-          auto goal_handle_ = future_handle.get();
-          if(!goal_handle_)
+          auto goal_handle = future_handle.get();
+          if(!goal_handle)
           {
             RCLCPP_ERROR(logger(), "Goal was rejected by server");
           }
@@ -556,10 +579,29 @@ inline void RosActionNode<T>::cancelGoal()
     }
   }
 
+  if(!goal_handle_)
+  {
+    // the goal was rejected by the server: nothing to cancel
+    return;
+  }
+
   auto& action_client = client_instance_->action_client;
 
-  auto future_result = action_client->async_get_result(goal_handle_);
-  auto future_cancel = action_client->async_cancel_goal(goal_handle_);
+  std::shared_future<WrappedResult> future_result;
+  std::shared_future<typename ActionClient::CancelResponse::SharedPtr> future_cancel;
+  try
+  {
+    future_result = action_client->async_get_result(goal_handle_);
+    future_cancel = action_client->async_cancel_goal(goal_handle_);
+  }
+  catch(const rclcpp_action::exceptions::UnknownGoalHandleError&)
+  {
+    // the goal already reached a terminal state, so the client forgot it
+    RCLCPP_WARN(logger(), "%s: goal of [%s] is no longer tracked, nothing to cancel",
+                name().c_str(), action_name_.c_str());
+    goal_handle_ = nullptr;
+    return;
+  }
 
   constexpr auto SUCCESS = rclcpp::FutureReturnCode::SUCCESS;
 
@@ -574,6 +616,7 @@ inline void RosActionNode<T>::cancelGoal()
     RCLCPP_ERROR(logger(), "Failed to get result call failed :( for [%s]",
                  action_name_.c_str());
   }
+  goal_handle_ = nullptr;
 }
 
 }  // namespace BT

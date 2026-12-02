@@ -45,6 +45,16 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
 
 
 ######################################################
+# TESTS
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(test_action_node_cancel test/test_action_node_cancel.cpp TIMEOUT 120)
+  target_link_libraries(test_action_node_cancel ${PROJECT_NAME})
+endif()
+
+######################################################
 # INSTALL
 
 install(DIRECTORY include/  DESTINATION include/)
